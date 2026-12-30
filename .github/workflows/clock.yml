@@ -1,0 +1,60 @@
+# Lives ONLY in the PUBLIC repository financebot-clock. Contains no secret value; uses repository secret PILOT_DISPATCH_TOKEN and variables TARGET_REPO, TARGET_WORKFLOW.
+# Purpose: be awake at 12:00 UTC and ask vasuoza/financebot to start the EXISTING 'Pilot tick' (pilot_collector.yml) once. It cannot predict anything itself and never dispatches after T+4 min.
+name: clock
+on:
+  schedule:                       # several arming chances: deliveries are best-effort and often hours late; a late waiter does nothing
+    - cron: '25 10 * * *'
+    - cron: '40 10 * * *'
+    - cron: '55 10 * * *'
+    - cron: '10 11 * * *'
+    - cron: '25 11 * * *'
+    - cron: '40 11 * * *'
+  workflow_dispatch: {}
+permissions:
+  contents: write                 # ONLY to append dispatch markers on the clock-log branch of THIS public repo
+concurrency:
+  group: clock-waiter
+  cancel-in-progress: false
+jobs:
+  wait-and-dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Decide, wait, dispatch
+        env:
+          TARGET_REPO: ${{ vars.TARGET_REPO || 'vasuoza/financebot' }}
+          TARGET_WORKFLOW: ${{ vars.TARGET_WORKFLOW || 'pilot_collector.yml' }}     # pilot_collector.yml
+          TOKEN: ${{ secrets.PILOT_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          THIS_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          DAY="$(date -u +%F)"; T="$(date -u -d "$DAY 12:00:00" +%s)"; NOW="$(date -u +%s)"
+          log() { echo "clock: $*"; }
+          # 1 late arming: more than 4 minutes after T is never dispatched (the private repo would refuse anyway)
+          if [ "$NOW" -gt $((T + 240)) ]; then log "armed too late ($((NOW - T))s after T): nothing dispatched"; MARK="late_armed_$((NOW - T))s"; DISPATCH=0
+          elif [ "$((T - NOW))" -gt 3300 ]; then log "more than 55 min before T: exit, a later cron arms"; exit 0
+          else DISPATCH=1; fi
+          # 2 once-per-day marker on branch clock-log (the waiter that sees a marker exits)
+          git clone -q --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${THIS_REPO}.git" repo 2>/dev/null || true
+          cd repo 2>/dev/null || { git init -q repo; cd repo; git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${THIS_REPO}.git"; }
+          if git ls-remote --exit-code --heads origin clock-log >/dev/null 2>&1; then git fetch -q --depth 1 origin clock-log; git checkout -q -B clock-log FETCH_HEAD
+          else git checkout -q --orphan clock-log; git rm -rq --cached . 2>/dev/null || true; fi
+          mkdir -p dispatch
+          if [ -e "dispatch/$DAY.json" ]; then log "marker for $DAY exists: nothing to do"; exit 0; fi
+          if [ "$DISPATCH" = 1 ]; then
+            # 3 sleep until T+3s (never earlier than T)
+            WAIT=$((T + 3 - $(date -u +%s))); [ "$WAIT" -gt 0 ] && sleep "$WAIT"
+            SENT="$(date -u +%s)"
+            if [ "$SENT" -gt $((T + 240)) ]; then MARK="too_late_after_wait"; DISPATCH=0; fi
+          fi
+          if [ "$DISPATCH" = 1 ] && [ -z "${TARGET_REPO:-}" ]; then MARK="trial_would_dispatch_at_$((SENT - T))s"; DISPATCH=0; log "trial mode (TARGET_REPO empty): no dispatch"; fi
+          if [ "$DISPATCH" = 1 ]; then
+            CODE="$(curl -sS -o resp.txt -w '%{http_code}' -X POST -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' \
+              "https://api.github.com/repos/$TARGET_REPO/actions/workflows/$TARGET_WORKFLOW/dispatches" \
+              -d '{"ref":"main"}' || echo 000)"
+            MARK="dispatch_http_$CODE"; case "$CODE" in 200|204) ;; *) log "dispatch failed: HTTP $CODE (no retry: a retry could land after the window)";; esac
+          fi
+          printf '{"day":"%s","T":%s,"started":%s,"outcome":"%s"}\n' "$DAY" "$T" "$NOW" "$MARK" > "dispatch/$DAY.json"
+          git add dispatch; git -c user.name=clock -c user.email=clock@users.noreply.github.com commit -q -m "clock $DAY $MARK"
+          git push -q origin HEAD:refs/heads/clock-log
